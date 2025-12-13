@@ -48,8 +48,41 @@ typedef struct {
     ListAddr end;
 } Bounds;
 
-static inline bool bounds_contains(const Bounds *b, ListAddr addr) {
+static inline bool bounds_contains_addr(const Bounds *b, ListAddr addr) {
     return addr >= b->start && addr < b->end;
+}
+
+/* Backwards-compatible alias */
+static inline bool bounds_contains(const Bounds *b, ListAddr addr) {
+    return bounds_contains_addr(b, addr);
+}
+
+/* Checks that [addr + node_off, addr + node_off + span) is entirely within bounds. */
+static inline bool bounds_contains_span(const Bounds *b, ListAddr addr, size_t node_off, size_t span) {
+    /* addr must itself be within bounds */
+    if (!bounds_contains_addr(b, addr)) return false;
+
+    uintptr_t base = (uintptr_t)addr;
+    uintptr_t off  = (uintptr_t)node_off;
+    uintptr_t sp   = (uintptr_t)span;
+
+    /* overflow check for base + off */
+    if (off > (UINTPTR_MAX - base)) return false;
+    uintptr_t p = base + off;
+
+    /* p must be within [start, end) */
+    if (p < (uintptr_t)b->start) return false;
+    if (p >= (uintptr_t)b->end) return false;
+
+    /* ensure p + span <= end (avoid underflow if end < p) */
+    uintptr_t end = (uintptr_t)b->end;
+    if (sp > (end - p)) return false;
+
+    return true;
+}
+
+static inline bool bounds_contains_node(const Bounds *b, ListAddr addr, size_t node_off) {
+    return bounds_contains_span(b, addr, node_off, sizeof(Node));
 }
 
 /* Helper to get node pointer from address + offset */
@@ -80,7 +113,7 @@ static inline void safe_queue_init(SafeQueue *q, Bounds bounds) {
  */
 static inline ListError safe_queue_push_back(SafeQueue *q, ListAddr addr, size_t node_off) {
     /* Check 1: Is address even in our memory region? */
-    if (!bounds_contains(&q->bounds, addr)) {
+    if (!bounds_contains_node(&q->bounds, addr, node_off)) {
         return LIST_ERR_OUT_OF_BOUNDS;
     }
 
@@ -113,7 +146,7 @@ static inline ListError safe_queue_push_back(SafeQueue *q, ListAddr addr, size_t
  * Insert at front
  */
 static inline ListError safe_queue_push_front(SafeQueue *q, ListAddr addr, size_t node_off) {
-    if (!bounds_contains(&q->bounds, addr)) {
+    if (!bounds_contains_node(&q->bounds, addr, node_off)) {
         return LIST_ERR_OUT_OF_BOUNDS;
     }
 
@@ -210,16 +243,54 @@ static inline ListError safe_queue_pop_back(SafeQueue *q, size_t node_off, ListA
 }
 
 /**
+ * Membership check: verifies addr is actually in this queue.
+ *
+ * This prevents accidental corruption when an address is "linked somewhere"
+ * (e.g., in the free list) but not linked in THIS queue.
+ */
+static inline bool safe_queue_contains(const SafeQueue *q, ListAddr addr, size_t node_off) {
+    if (q->head == LIST_NULL) return false;
+
+    /* Cap traversal to avoid infinite loops on corruption. */
+    size_t max_steps = (q->len > 0) ? q->len : 1;
+    ListAddr cur = q->head;
+
+    for (size_t i = 0; i < max_steps && cur != LIST_NULL; i++) {
+        if (cur == addr) return true;
+
+        if (!bounds_contains_node(&q->bounds, cur, node_off)) {
+            return false;
+        }
+
+        Node *n = get_node(cur, node_off);
+
+        /* End of list conditions (single element or tail). */
+        if (n->next == LIST_NULL || n->next == cur) {
+            break;
+        }
+
+        cur = n->next;
+    }
+
+    return false;
+}
+
+/**
  * Remove arbitrary node from queue
  */
 static inline ListError safe_queue_remove(SafeQueue *q, ListAddr addr, size_t node_off) {
-    if (!bounds_contains(&q->bounds, addr)) {
+    if (!bounds_contains_node(&q->bounds, addr, node_off)) {
         return LIST_ERR_OUT_OF_BOUNDS;
     }
 
     Node *node = get_node(addr, node_off);
 
     if (!node_is_linked(node)) {
+        return LIST_ERR_NOT_LINKED;
+    }
+
+    /* Verify membership: a node can be linked in the free list, not this queue. */
+    if (!safe_queue_contains(q, addr, node_off)) {
         return LIST_ERR_NOT_LINKED;
     }
 
@@ -292,7 +363,7 @@ static inline void free_list_init(FreeList *fl, Bounds bounds) {
  * Free memory - node becomes linked, preventing UAF
  */
 static inline ListError free_list_free(FreeList *fl, ListAddr addr, size_t node_off) {
-    if (!bounds_contains(&fl->bounds, addr)) {
+    if (!bounds_contains_node(&fl->bounds, addr, node_off)) {
         return LIST_ERR_OUT_OF_BOUNDS;
     }
 
@@ -304,7 +375,7 @@ static inline ListError free_list_free(FreeList *fl, ListAddr addr, size_t node_
     }
 
     node->next = fl->top;
-    node->prev = LIST_NULL;  /* Singly-linked, but still marks as linked via next */
+    node->prev = addr;       /* Marker: ensures node_is_linked() even when next==NULL */
 
     fl->top = addr;
     return LIST_OK;
@@ -319,6 +390,10 @@ static inline ListError free_list_alloc(FreeList *fl, size_t node_off, ListAddr 
     }
 
     ListAddr addr = fl->top;
+    if (!bounds_contains_node(&fl->bounds, addr, node_off)) {
+        return LIST_ERR_OUT_OF_BOUNDS;
+    }
+
     Node *node = get_node(addr, node_off);
 
     fl->top = node->next;
@@ -338,9 +413,14 @@ static inline void free_list_init_range(FreeList *fl, size_t node_off,
     /* Add items in reverse so first item is at top */
     for (size_t i = 0; i < count; i++) {
         ListAddr addr = fl->bounds.start + (i * item_size);
+        if (!bounds_contains_node(&fl->bounds, addr, node_off)) {
+            /* Misconfigured node_off / item_size would cause OOB; stop safely. */
+            break;
+        }
+
         Node *node = get_node(addr, node_off);
         node->next = fl->top;
-        node->prev = LIST_NULL;
+        node->prev = addr; /* Marker: keeps last element 'linked' */
         fl->top = addr;
     }
 }

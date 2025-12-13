@@ -29,6 +29,13 @@ static const char* list_error_str(ListError err) {
     }
 }
 
+static void print_node_state(const char* label, ListAddr addr, size_t node_off) {
+    Node *n = get_node(addr, node_off);
+    printf("%s addr=%p node{next=%p prev=%p} is_linked=%d\n",
+           label, (void*)addr, (void*)n->next, (void*)n->prev, (int)node_is_linked(n));
+}
+
+
 int main(void) {
     printf("=== Safe List UAF Detection Demo ===\n\n");
 
@@ -167,6 +174,107 @@ int main(void) {
     free_list_alloc(&freelist, node_off, &addr5);
     printf("After RE-ALLOC: is_linked=%d (unlinked again, safe to use)\n\n", node_is_linked(n5));
 
+
+    /* --------------------------------------------------------
+     * Test 6: GAP - Free-list-empty breaks "freed => linked" invariant
+     * -------------------------------------------------------- */
+    printf("--- Test 6: GAP - Free-list-empty breaks linked marking ---\n");
+
+    {
+        FreeList fl;
+        free_list_init(&fl, pool_bounds);
+        free_list_init_range(&fl, node_off, sizeof(Entity), POOL_SIZE);
+
+        /* Drain the free list completely */
+        ListAddr addrs[POOL_SIZE];
+        for (size_t i = 0; i < POOL_SIZE; i++) {
+            ListError e = free_list_alloc(&fl, node_off, &addrs[i]);
+            printf("Drain alloc[%zu]: %s (addr=%p)\n", i, list_error_str(e), (void*)addrs[i]);
+        }
+        printf("After draining: fl.top=%p (expected NULL)\n", (void*)fl.top);
+
+        /* Now fl.top == NULL, so free_list_free() writes next=NULL and prev=NULL.
+           node_is_linked() becomes false even though the node is on the free list. */
+        ListAddr victim = addrs[0];
+
+        ListError e1 = free_list_free(&fl, victim, node_off);
+        printf("free(victim) with empty freelist: %s\n", list_error_str(e1));
+        print_node_state("victim after 1st free:", victim, node_off);
+
+        ListError e2 = free_list_free(&fl, victim, node_off);
+        printf("double-free(victim) immediately: %s  <-- BUG if OK\n", list_error_str(e2));
+        print_node_state("victim after 2nd free:", victim, node_off);
+
+        /* Consequence: allocator can return the same address twice */
+        ListAddr a1 = LIST_NULL, a2 = LIST_NULL;
+        ListError ea1 = free_list_alloc(&fl, node_off, &a1);
+        ListError ea2 = free_list_alloc(&fl, node_off, &a2);
+        printf("alloc #1 after double-free: %s (addr=%p)\n", list_error_str(ea1), (void*)a1);
+        printf("alloc #2 after double-free: %s (addr=%p)  <-- BUG if same as #1\n\n", list_error_str(ea2), (void*)a2);
+    }
+
+    /* --------------------------------------------------------
+     * Test 7: GAP - safe_queue_remove() accepts "linked anywhere"
+     * -------------------------------------------------------- */
+    printf("--- Test 7: GAP - Removing a freed node corrupts the queue ---\n");
+
+    {
+        FreeList fl;
+        free_list_init(&fl, pool_bounds);
+        free_list_init_range(&fl, node_off, sizeof(Entity), POOL_SIZE);
+
+        SafeQueue q;
+        safe_queue_init(&q, pool_bounds);
+
+        ListAddr x = LIST_NULL, y = LIST_NULL;
+        free_list_alloc(&fl, node_off, &x);
+        free_list_alloc(&fl, node_off, &y);
+
+        safe_queue_push_back(&q, x, node_off);
+
+        printf("Queue before: head=%p tail=%p len=%zu\n", (void*)q.head, (void*)q.tail, q.len);
+
+        /* y is NOT in the queue, but we free it (so it becomes linked in the free list). */
+        free_list_free(&fl, y, node_off);
+        print_node_state("y after free:", y, node_off);
+
+        /* This should really be NOT_LINKED (not a member of q),
+           but safe_queue_remove() only checks node_is_linked(), not list ownership. */
+        ListError er = safe_queue_remove(&q, y, node_off);
+        printf("safe_queue_remove(y): %s  <-- BUG if OK\n", list_error_str(er));
+
+        printf("Queue after:  head=%p tail=%p len=%zu (expected head=%p tail=%p len=1)\n\n",
+               (void*)q.head, (void*)q.tail, q.len, (void*)x, (void*)x);
+    }
+
+    /* --------------------------------------------------------
+     * Test 8: GAP - addr can be in-bounds while (addr + node_off) is out-of-bounds
+     * -------------------------------------------------------- */
+    printf("--- Test 8: GAP - In-bounds addr but out-of-bounds node_off ---\n");
+
+    {
+        SafeQueue q8;
+        safe_queue_init(&q8, pool_bounds);
+        ListAddr addr = pool_bounds.start; /* definitely in bounds */
+        size_t bad_off = (size_t)(pool_bounds.end - addr) + 16; /* forces addr+bad_off > end */
+        ListAddr node_ptr = PTR_TO_ADDR(get_node(addr, bad_off));
+
+        printf("bounds_contains(addr)=%d\n", bounds_contains(&pool_bounds, addr));
+        printf("addr=%p, end=%p\n", (void*)addr, (void*)pool_bounds.end);
+        printf("bad_off=%zu => get_node(addr,bad_off)=%p\n", bad_off, (void*)node_ptr);
+
+        if (node_ptr >= pool_bounds.end) {
+            printf("Result: get_node() points PAST the pool bounds (would be OOB dereference if used in push/remove).\n\n");
+        } else {
+            printf("Unexpected: computed node pointer still in bounds (adjust bad_off if this happens).\n\n");
+        }
+
+        printf("Attempting safe_queue_push_back(addr, bad_off)...\n");
+        ListError e = safe_queue_push_back(&q8, addr, bad_off);
+        printf("Result: %s (expected OUT_OF_BOUNDS)\n", list_error_str(e));
+    }
+
     printf("=== All tests complete ===\n");
+
     return 0;
 }
